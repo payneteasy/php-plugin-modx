@@ -40,6 +40,48 @@ if ($object->xpdo) {
                     '{core_path}components/minishop2/custom/payment/payneteasy.class.php'
                 );
             }
+
+            // Card fields of the direct payment form must not be kept in the miniShop2
+            // order storage (session, usually stored in the database). The plugin is
+            // created here, at install and upgrade, and recreated with the current code.
+            $cardPluginName = 'PaynetEasyCardFields';
+            if ($existingCardPlugin = $modx->getObject('modPlugin', ['name' => $cardPluginName])) {
+                $modx->removeCollection('modPluginEvent', ['pluginid' => $existingCardPlugin->get('id')]);
+                $existingCardPlugin->remove();
+            }
+            $cardPlugin = $modx->newObject('modPlugin');
+            $cardPlugin->set('name', $cardPluginName);
+            $cardPlugin->set('description', 'PaynetEasy: keeps card data out of the order storage');
+            $cardPlugin->set('plugincode', '
+    $cardFields = ["credit_card_number", "card_printed_name", "expire_month", "expire_year", "cvv2"];
+    switch ($modx->event->name) {
+        case "msOnBeforeAddToOrder":
+            if (in_array($key, $cardFields, true)) {
+                $modx->event->returnedValues["value"] = "";
+            }
+            break;
+        case "msOnSubmitOrder":
+            if (is_array($data)) {
+                foreach ($cardFields as $field) {
+                    unset($data[$field]);
+                }
+                $modx->event->returnedValues["data"] = $data;
+            }
+            break;
+    }
+');
+            $cardPlugin->set('disabled', 0);
+            if ($cardPlugin->save()) {
+                foreach (['msOnBeforeAddToOrder', 'msOnSubmitOrder'] as $cardEvent) {
+                    $pluginEvent = $modx->newObject('modPluginEvent');
+                    $pluginEvent->set('pluginid', $cardPlugin->get('id'));
+                    $pluginEvent->set('event', $cardEvent);
+                    $pluginEvent->save();
+                }
+                $modx->cacheManager->refresh();
+            } else {
+                $modx->log(modX::LOG_LEVEL_ERROR, 'Could not save plugin ' . $cardPluginName);
+            }
             break;
 
         case xPDOTransport::ACTION_UNINSTALL:
