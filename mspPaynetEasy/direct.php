@@ -1,7 +1,7 @@
 <?php
 
-// Shows the 3-D Secure page of a direct payment. Runs inside MODX, once, and only
-// in the session the payment was started in, while the permission is not expired.
+// Shows the 3-D Secure page of a direct payment. Runs inside MODX, shows the form once,
+// only in the session the payment was started in, while the permission is not expired.
 const MODX_API_MODE = true;
 
 require dirname(__DIR__) . '/index.php';
@@ -17,26 +17,44 @@ $orderId = (string) ($_GET['orderId'] ?? '');
 
 $handler = new PaynetEasy($modx->newObject(msPayment::class));
 
-if (!ctype_digit($orderId) || !$handler->useDirectPage((int) $orderId)) {
+if (!ctype_digit($orderId) || !$handler->hasDirectPage((int) $orderId)) {
     http_response_code(404);
     exit;
 }
 
-$neutralMessage = $modx->lexicon('ms2_payment_payneteasy_unsuccessful_payment_message');
+// A page that asks the browser to come back in a few seconds: the form is not ready yet
+$waitPage = function () use ($orderId) {
+    $self = '/mspPaynetEasy/direct.php?orderId=' . (int) $orderId;
+    header('Cache-Control: no-store');
+    echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3;url='
+        . htmlspecialchars($self, ENT_QUOTES, 'UTF-8') . '"></head><body><p>Please wait, the payment is being processed...</p></body></html>';
+};
 
 try {
     $paymentStatus = $handler->getPaymentStatus($orderId);
 } catch (\Throwable $e) {
+    // The permission is kept: the page asks the gateway again
     $handler->logger->error('direct page > ' . $e->getMessage() . '; Order id: ' . $orderId);
-    echo htmlspecialchars($neutralMessage, ENT_QUOTES, 'UTF-8');
+    $waitPage();
     exit;
 }
 
-// The 3-D Secure form comes from the gateway as HTML.
-if (isset($paymentStatus['html'])) {
-    echo $paymentStatus['html'];
+$html = (string) ($paymentStatus['html'] ?? '');
+$status = trim((string) ($paymentStatus['status'] ?? ''));
+
+if ($html !== '') {
+    // The 3-D Secure form comes from the gateway as HTML; it is shown once
+    $handler->forgetDirectPage((int) $orderId);
+    echo $html;
+} elseif ($status === 'processing') {
+    // The gateway has not prepared the form yet
+    $waitPage();
 } else {
-    // The gateway error text goes to the log only
-    $handler->logger->error('direct page > ' . ($paymentStatus['error-message'] ?? 'no form') . '; Order id: ' . $orderId);
-    echo htmlspecialchars($neutralMessage, ENT_QUOTES, 'UTF-8');
+    // A final result without a form: the return page records it and opens the result page
+    $handler->forgetDirectPage((int) $orderId);
+    if ($status === '') {
+        // The gateway error text goes to the log only
+        $handler->logger->error('direct page > ' . ($paymentStatus['error-message'] ?? 'no form') . '; Order id: ' . $orderId);
+    }
+    $modx->sendRedirect($handler->getReturnUrl((int) $orderId));
 }

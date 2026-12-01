@@ -1023,20 +1023,30 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
     /**
      * True, if this session may open the 3-D Secure page of the order now.
-     * The permission is used up: the page is not shown a second time.
+     * The permission stays until the form is shown (forgetDirectPage) or expires.
      */
-    public function useDirectPage(int $orderId): bool
+    public function hasDirectPage(int $orderId): bool
     {
         $issued = $_SESSION['payneteasy_direct_page'][$orderId] ?? null;
-        unset($_SESSION['payneteasy_direct_page'][$orderId]);
-
         if ($orderId <= 0 || !is_int($issued)) {
             return false;
         }
 
         $age = time() - $issued;
+        if ($age < 0 || $age > self::DIRECT_PAGE_TTL) {
+            unset($_SESSION['payneteasy_direct_page'][$orderId]);
+            return false;
+        }
 
-        return $age >= 0 && $age <= self::DIRECT_PAGE_TTL;
+        return true;
+    }
+
+    /**
+     * Uses up the permission: the 3-D Secure form is not shown a second time.
+     */
+    public function forgetDirectPage(int $orderId): void
+    {
+        unset($_SESSION['payneteasy_direct_page'][$orderId]);
     }
 
     /**
