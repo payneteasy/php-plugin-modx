@@ -98,7 +98,8 @@ if ($object->xpdo) {
             if ($payment) {
                 $payment->remove();
             }
-            $modx->removeCollection(modSystemSetting::class, ['key:LIKE' => 'ms2\_payment\_rb\_%']);
+            // Only the settings of this module
+            $modx->removeCollection(modSystemSetting::class, ['key:LIKE' => 'ms2\_payment\_payneteasy\_%']);
             break;
     }
 }
