@@ -37,10 +37,11 @@ $neutralMessage = $modx->lexicon('ms2_payment_payneteasy_unsuccessful_payment_me
 $orderId = '';
 $mode = $_REQUEST['mode'] ?? '';
 $requestData = [];
-// Logging request data
-if (in_array($mode, ['return', 'webhook'], true)) {
+// Only the return address is served: the customer return and the gateway
+// notification both come to it (mode=return) with the token of the order.
+if ($mode === 'return') {
     $handler->logger->setOption('additionalCommonText', $mode . '-' . rand(1111, 9999));
-    $requestData = ($mode === 'return') ? $_REQUEST : (json_decode(file_get_contents('php://input'), true) ?: []);
+    $requestData = $_REQUEST;
     // Only gateway fields and the order id are logged: no cookies, no card data
     $handler->logger->debug(
         $mode . ': ',
@@ -86,10 +87,6 @@ try {
 
     $receive = $handler->receive($order);
 
-    // A webhook request needs no redirect,
-    // so stop here
-    if ($mode === 'webhook') die($receive ? 'ok' : 'error');
-
     // Set parameters and context
     $params['msorder'] = (int)$orderId;
     $orderContext = $order->get('context');
@@ -118,10 +115,6 @@ try {
         $orderId ?: ''
     ));
 
-    if ($mode === 'webhook') {
-        http_response_code(400);
-        die('error');
-    }
     // The visitor sees a neutral page only
     die(htmlspecialchars($neutralMessage, ENT_QUOTES, 'UTF-8') . ' <a href="/">Go Home</a>');
 }

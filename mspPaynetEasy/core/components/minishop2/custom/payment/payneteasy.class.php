@@ -132,7 +132,14 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 throw new \Exception($this->modx->lexicon('ms2_payment_payneteasy_url_fetch_error'));
             }
 
-            $paymentStatus = $this->getPaymentStatus($this->order->get('id'));
+            // The sale is started: an unusable status answer sends the customer to the
+            // return page, which asks the gateway again
+            try {
+                $paymentStatus = $this->getPaymentStatus($this->order->get('id'));
+            } catch (\Exception $e) {
+                $this->logger->error(__FUNCTION__ . ' > ' . $e->getMessage() . '; Order id: ' . $this->order->get('id'));
+                $paymentStatus = [];
+            }
 
             if (trim($paymentStatus['status'] ?? '') == 'processing') {
                 if ($this->config['payment_method'] == 'form') {
@@ -833,6 +840,13 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
             __FUNCTION__ . ' > getOrderInfo - OUTPUT: ', [
             'response' => $response
         ]);
+
+        // The gateway answers for any transaction id: only an answer that names this
+        // order and its payment attempt is used, otherwise the order is left as it is
+        if (trim((string) ($response['merchant-order-id'] ?? '')) !== (string) $id_order
+            || trim((string) ($response['paynet-order-id'] ?? '')) !== (string) $paynet_order_id[0]['paynet_order_id']) {
+            throw new \Exception('The gateway status does not name this order and payment');
+        }
 
         return $response;
     }
