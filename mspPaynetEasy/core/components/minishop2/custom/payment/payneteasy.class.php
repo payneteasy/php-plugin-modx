@@ -60,90 +60,13 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
         $this->setPayneteasyLogger();
 
-        $this->ensureCardFieldsPlugin();
-    }
-
-
-    /**
-     * Card fields of the direct payment form must not be kept in the miniShop2
-     * order storage (session, usually stored in the database). The plugin that
-     * keeps them out is created by the installer; a shop that was updated by
-     * copying the files gets the same plugin here.
-     *
-     * @param string $name Plugin name.
-     */
-    private function ensureCardFieldsPlugin(string $name = 'PaynetEasyCardFields'): void
-    {
-        static $checked = [];
-        if (isset($checked[$name])) {
-            return;
-        }
-        $checked[$name] = true;
-
-        $cardFields = ['credit_card_number', 'card_printed_name', 'expire_month', 'expire_year', 'cvv2'];
-
-        try {
-            // Values stored before the plugin was in place
-            foreach ($cardFields as $field) {
-                if (isset($_SESSION['minishop2']['order'][$field])) {
-                    unset($_SESSION['minishop2']['order'][$field]);
-                }
+        // Card fields must not stay in the order storage of the session
+        // (values stored before the card fields plugin was installed).
+        // The plugin itself is created by the installer, not here.
+        foreach (['credit_card_number', 'card_printed_name', 'expire_month', 'expire_year', 'cvv2'] as $field) {
+            if (isset($_SESSION['minishop2']['order'][$field])) {
+                unset($_SESSION['minishop2']['order'][$field]);
             }
-
-            if ($this->modx->getCount('modPlugin', ['name' => $name])) {
-                return;
-            }
-
-            // Only one request creates the plugin
-            $lockName = $this->getLockName('plugin');
-            if (!$this->getLock($lockName, 0)) {
-                return;
-            }
-
-            try {
-                if ($this->modx->getCount('modPlugin', ['name' => $name])) {
-                    return;
-                }
-
-                $plugin = $this->modx->newObject('modPlugin');
-                $plugin->set('name', $name);
-                $plugin->set('description', 'PaynetEasy: keeps card data out of the order storage');
-                $plugin->set('plugincode', '
-    $cardFields = ["' . implode('", "', $cardFields) . '"];
-    switch ($modx->event->name) {
-        case "msOnBeforeAddToOrder":
-            if (in_array($key, $cardFields, true)) {
-                $modx->event->returnedValues["value"] = "";
-            }
-            break;
-        case "msOnSubmitOrder":
-            if (is_array($data)) {
-                foreach ($cardFields as $field) {
-                    unset($data[$field]);
-                }
-                $modx->event->returnedValues["data"] = $data;
-            }
-            break;
-    }
-');
-                $plugin->set('disabled', 0);
-                if (!$plugin->save()) {
-                    throw new \Exception('Could not save the plugin ' . $name);
-                }
-                foreach (['msOnBeforeAddToOrder', 'msOnSubmitOrder'] as $event) {
-                    $pluginEvent = $this->modx->newObject('modPluginEvent');
-                    $pluginEvent->set('pluginid', $plugin->get('id'));
-                    $pluginEvent->set('event', $event);
-                    $pluginEvent->save();
-                }
-
-                // New plugins take effect only after the cache is refreshed
-                $this->modx->cacheManager->refresh();
-            } finally {
-                $this->releaseLock($lockName);
-            }
-        } catch (\Throwable $e) {
-            $this->logger->error(__FUNCTION__ . ' > ' . $e->getMessage());
         }
     }
 
@@ -203,9 +126,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 throw new \Exception($this->modx->lexicon('ms2_err_status_wrong'));
             }
 
-            $siteUrl = $this->modx->getOption('site_url');
-            $assetsUrl = $this->modx->getOption('assets_url') . 'components/minishop2/';
-            $returnUrl = $siteUrl . substr($assetsUrl, 1) . 'payment/payneteasy.php?mode=return';
+            $returnUrl = $this->getReturnUrl((int) $this->order->get('id'));
 
             if (empty($payUrl = $this->getPayUrl())) {
                 throw new \Exception($this->modx->lexicon('ms2_payment_payneteasy_url_fetch_error'));
@@ -224,8 +145,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 elseif ($this->config['payment_method'] == 'direct') {
                     if ($this->config['three_d_secure']) {
                         return $this->success('', [
-                            'redirect' => '/mspPaynetEasy/direct.php?orderId='.$this->order->get('id')
-                                . '&token=' . $this->directPageToken($this->order->get('id')),
+                            'redirect' => $this->getDirectPageUrl((int) $this->order->get('id')),
                             'msorder' => $this->order->get('id')
                         ]);
                     }
@@ -236,7 +156,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
             // without 3-D Secure): the return page reads the status from the
             // gateway, updates the order and shows the result
             return $this->success('', [
-                'redirect' => $returnUrl . '&client_orderid=' . (int) $this->order->get('id'),
+                'redirect' => $returnUrl,
                 'msorder' => $this->order->get('id')
             ]);
         } catch (\Exception | PaynetEasyException $e) {
@@ -267,7 +187,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 );
             }
 
-            return $this->error($e->getMessage(), [
+            return $this->error($this->modx->lexicon('ms2_payment_payneteasy_unsuccessful_payment_message'), [
                 'redirect' => $failure
             ]);
         }
@@ -557,10 +477,8 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
             }
         }
 
-        // Get return url
-        $siteUrl = $this->modx->getOption('site_url');
-        $assetsUrl = $this->modx->getOption('assets_url') . 'components/minishop2/';
-        $returnUrl = $siteUrl . substr($assetsUrl, 1) . 'payment/payneteasy.php?mode=return';
+        // Return url: the gateway and the customer come back to it with the order id and the token
+        $returnUrl = $this->getReturnUrl((int) $this->order->get('id'));
 
         $payneteasy_card_number       = $_POST['credit_card_number']??'';
         $payneteasy_card_expiry_month = $_POST['expire_month']??'';
@@ -974,58 +892,6 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
 
     /**
-     * Sends a refund request to PAYNETEASY, returns the result and logs the request and response data.
-     * If the request succeeds, the refund is also shown in the CMS.
-     *
-     * @return array
-     */
-    private function makeChargebackInPayneteasy(): array
-    {
-        // Logging input
-        $this->logger->debug(
-            __FUNCTION__ . ' > setRefunds - INPUT: ', [
-            'arguments' => [
-                'order_id' => $this->order->get('id')
-            ]
-        ]);
-
-        $sql = "SELECT paynet_order_id FROM payneteasy_payments WHERE merchant_order_id = :merchant_order_id";
-        $statement = $this->modx->prepare($sql);
-        if ($statement->execute(['merchant_order_id' => $this->order->get('id')]))
-            $paynet_order_id = $statement->fetchAll(PDO::FETCH_ASSOC);
-
-        $data = [
-            'login' => $this->config['login'],
-            'client_orderid' => $this->order->get('id'),
-            'orderid' => $paynet_order_id[0]['paynet_order_id'],
-            'comment' => 'Order cancel '
-        ];
-
-        $data['control'] = $this->signPaymentRequest($data, $this->config['endpoint_id'], $this->config['control_key']);
-
-        $action_url = $this->config['live_url'];
-        if ($this->config['sandbox'])
-            $action_url = $this->config['sandbox_url'];
-
-        $response = $this->getPaynetApi()->return(
-            $data,
-            $this->config['payment_method'],
-            $this->config['sandbox'],
-            $action_url,
-            $this->config['endpoint_id']
-        );
-
-        // Logging output
-        $this->logger->debug(
-            __FUNCTION__ . ' > setRefunds - OUTPUT: ', [
-            'response' => $response
-        ]);
-
-        return $response;
-    }
-
-
-    /**
      * Create and return an instance of the PaynetApi
      *
      * @return PaynetApi An instance of the PaynetApi class.
@@ -1107,11 +973,83 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
 
     /**
-     * Token that binds the 3-D Secure page link to the order.
+     * Lifetime of the 3-D Secure page link, seconds.
      */
-    public function directPageToken($orderId): string
+    private const DIRECT_PAGE_TTL = 1800;
+
+    /**
+     * Return url of the payment. The token binds the request to this order:
+     * a return request without a valid token changes nothing.
+     */
+    public function getReturnUrl(int $orderId): string
     {
-        return hash_hmac('sha256', 'direct:' . (int) $orderId, (string) $this->config['control_key']);
+        $siteUrl = $this->modx->getOption('site_url');
+        $assetsUrl = $this->modx->getOption('assets_url') . 'components/minishop2/';
+
+        return $siteUrl . substr($assetsUrl, 1) . 'payment/payneteasy.php?mode=return'
+            . '&client_orderid=' . $orderId
+            . '&return_token=' . $this->returnToken($orderId);
+    }
+
+    /**
+     * Token of the return url, bound to the order id.
+     */
+    public function returnToken(int $orderId): string
+    {
+        return hash_hmac('sha256', 'return:' . $orderId, trim((string) $this->config['control_key']));
+    }
+
+    /**
+     * True, if the return request carries the token of its order.
+     */
+    public function isReturnAuthorized(array $params): bool
+    {
+        $orderId = (int) ($params['client_orderid'] ?? 0);
+        $token = (string) ($params['return_token'] ?? '');
+
+        return $orderId > 0 && $token !== '' && hash_equals($this->returnToken($orderId), $token);
+    }
+
+    /**
+     * Url of the 3-D Secure page. The link carries no secret: the page is shown
+     * once, to the session the payment was started in, within DIRECT_PAGE_TTL seconds.
+     */
+    public function getDirectPageUrl(int $orderId): string
+    {
+        $_SESSION['payneteasy_direct_page'][$orderId] = time();
+
+        return '/mspPaynetEasy/direct.php?orderId=' . $orderId;
+    }
+
+    /**
+     * True, if this session may open the 3-D Secure page of the order now.
+     * The permission is used up: the page is not shown a second time.
+     */
+    public function useDirectPage(int $orderId): bool
+    {
+        $issued = $_SESSION['payneteasy_direct_page'][$orderId] ?? null;
+        unset($_SESSION['payneteasy_direct_page'][$orderId]);
+
+        if ($orderId <= 0 || !is_int($issued)) {
+            return false;
+        }
+
+        $age = time() - $issued;
+
+        return $age >= 0 && $age <= self::DIRECT_PAGE_TTL;
+    }
+
+    /**
+     * Only gateway fields go to the log: never cookies, card data or the request as a whole.
+     */
+    public static function gatewayLogFields(array $params): array
+    {
+        $allowed = [
+            'client_orderid', 'orderid', 'paynet-order-id', 'merchant-order-id',
+            'status', 'amount', 'currency', 'type', 'error-code', 'error-message',
+        ];
+
+        return array_intersect_key($params, array_flip($allowed));
     }
 
 
