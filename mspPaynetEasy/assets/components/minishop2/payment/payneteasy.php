@@ -87,6 +87,19 @@ try {
 
     $receive = $handler->receive($order);
 
+    // The payment is still in progress (or the gateway did not answer): the customer
+    // waits on a page that asks again in a few seconds, instead of a failure page
+    // that could make them pay a second time
+    if (!$receive && $handler->isResultPending()) {
+        header('Cache-Control: no-store');
+        $self = $handler->getReturnUrl((int) $orderId);
+        echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex">'
+            . '<meta http-equiv="refresh" content="5;url=' . htmlspecialchars($self, ENT_QUOTES, 'UTF-8') . '"></head><body><p>'
+            . htmlspecialchars($modx->lexicon('ms2_payment_payneteasy_processing_message'), ENT_QUOTES, 'UTF-8')
+            . '</p></body></html>';
+        exit;
+    }
+
     // Set parameters and context
     $params['msorder'] = (int)$orderId;
     $orderContext = $order->get('context');

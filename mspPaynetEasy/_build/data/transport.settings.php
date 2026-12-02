@@ -47,7 +47,7 @@ $tmp = [
         'area' => 'ms2_payment',
     ],
     'logging' => [
-        'value' => true,
+        'value' => false,
         'xtype' => 'combo-boolean',
         'area' => 'ms2_payment',
     ],
