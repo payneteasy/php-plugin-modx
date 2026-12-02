@@ -22,6 +22,8 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
     private msOrder $order;
     public PaynetEasyLogger $logger;
+    // The last receive() got no final result (see isResultPending())
+    private bool $resultPending = false;
 
     /**
      * PaynetEasy constructor.
@@ -534,10 +536,8 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
             __FUNCTION__ . ' > getOrderLink - INPUT: ', [
             'arguments' => [
                 'orderId' => $this->order->get('id'),
-                'customerEmail' => $customerEmail,
                 'time' => time(),
-                'cost' => $cost,
-                'returnUrl' => $returnUrl
+                'cost' => $cost
             ]
         ]);
 
@@ -567,7 +567,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         // Logging output
         $this->logger->debug(
             __FUNCTION__ . ' > getOrderLink - OUTPUT: ', [
-            'response' => $response
+            'response' => self::gatewayLogFields((array) $response)
         ]);
 
         // A refused sale has no payment id: nothing to pay and nothing to track
@@ -712,6 +712,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
     public function receive(msOrder $order)
     {
         $this->order = $order;
+        $this->resultPending = false;
 
         // The customer return and the gateway callback come at the same time:
         // one request at a time checks and changes an order.
@@ -724,7 +725,10 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 // The other request sets the status; answer with what the order has now
                 $this->logger->error(__FUNCTION__ . ' > the order is being processed by another request; Order id: ' . $this->order->get('id'));
 
-                return $this->isOrderPaid();
+                $paid = $this->isOrderPaid();
+                $this->resultPending = !$paid;
+
+                return $paid;
             }
 
             // The order may have been changed while waiting for the lock: read it again
@@ -733,8 +737,18 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 $this->order = $freshOrder;
             }
 
-            $paymentStatus = $this->getPaymentStatus($this->order->get('id'));
+            try {
+                $paymentStatus = $this->getPaymentStatus($this->order->get('id'));
+            } catch (\Exception $e) {
+                // No usable answer from the gateway: the result is not known yet
+                $this->resultPending = !$e instanceof \DomainException;
+                throw $e;
+            }
             $status = trim((string) ($paymentStatus['status'] ?? ''));
+
+            if ($status === 'processing') {
+                $this->resultPending = true;
+            }
 
             if ($status === 'approved' && !$this->isPaidInFull($paymentStatus)) {
                 $paidStatus = (int) $this->modx->getOption('ms2_status_paid', null, 2) ?: 2;
@@ -777,6 +791,16 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
 
     /**
+     * True when the last receive() did not get a final result: the payment is in
+     * progress or the gateway could not be asked. The customer waits, the result
+     * comes with the next request or the gateway callback.
+     */
+    public function isResultPending(): bool
+    {
+        return $this->resultPending;
+    }
+
+    /**
      * Whether the order has the paid status in the database now.
      */
     private function isOrderPaid(): bool
@@ -804,7 +828,8 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
             $paynet_order_id = $statement->fetchAll(PDO::FETCH_ASSOC);
 
         if (empty($paynet_order_id[0]['paynet_order_id'])) {
-            throw new \Exception('No payment was started for the order');
+            // Not a gateway problem: nothing to wait for
+            throw new \DomainException('No payment was started for the order');
         }
 
         // Logging input
@@ -838,7 +863,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         // Logging output
         $this->logger->debug(
             __FUNCTION__ . ' > getOrderInfo - OUTPUT: ', [
-            'response' => $response
+            'response' => self::gatewayLogFields((array) $response)
         ]);
 
         // The gateway answers for any transaction id: only an answer that names this
@@ -936,7 +961,8 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         $modx->setLogTarget([
             'target' => 'FILE',
             'options' => [
-                'filename' => 'payneteasy-' . date('d-m-Y') . '.log'
+                // The name is not guessable: the log folder may be open to the web
+                'filename' => 'payneteasy-' . date('d-m-Y') . '-' . substr(hash('sha256', 'payneteasy-log|' . $modx->site_id . '|' . MODX_CORE_PATH), 0, 16) . '.log'
             ]
         ]);
 

@@ -19,4 +19,5 @@ $_lang['ms2_payment_payneteasy_error_email_desc'] = 'Произошла ошиб
 $_lang['ms2_payment_payneteasy_error_email_error'] = 'При попытке отправить письмо произошла ошибка';
 $_lang['ms2_payment_payneteasy_delivery'] = 'Доставка';
 $_lang['ms2_payment_payneteasy_unsuccessful_payment_message'] = 'Неудачная оплата';
+$_lang['ms2_payment_payneteasy_processing_message'] = 'Платёж обрабатывается. Страница обновится через несколько секунд; пожалуйста, не оплачивайте заказ повторно.';
 $_lang['ms2_payment_payneteasy_url_fetch_error'] = 'Ошибка получения URL оплаты.';
