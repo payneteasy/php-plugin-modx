@@ -53,6 +53,8 @@ class PaynetApi extends Request
 
     protected function curlRequestHandler($action, $data, $method, $integration_method, $type, $action_url)
     {
+        // A gateway address saved without the final slash still names the right host
+        $action_url = rtrim((string) $action_url, '/') . '/';
         $curl = curl_init($action_url.$this->url.$action);
 
         curl_setopt_array($curl, array

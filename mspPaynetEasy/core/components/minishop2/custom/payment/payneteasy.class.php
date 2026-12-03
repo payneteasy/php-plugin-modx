@@ -130,6 +130,11 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
             $returnUrl = $this->getReturnUrl((int) $this->order->get('id'));
 
+            // A card sale of the order got no answer: it may have been made, no new sale
+            if ($this->hasUnknownAttempt((int) $this->order->get('id'))) {
+                throw new \Exception($this->modx->lexicon('ms2_payment_payneteasy_unsuccessful_payment_message'));
+            }
+
             if (empty($payUrl = $this->getPayUrl())) {
                 throw new \Exception($this->modx->lexicon('ms2_payment_payneteasy_url_fetch_error'));
             }
@@ -198,7 +203,8 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
             // Set parameters and context
             $params['msorder'] = (int) $this->order->get('id');
 
-            // Get failure url page
+            // Get failure url page (the site start page when none is set)
+            $failure = $this->modx->getOption('site_url');
             if ($id = $this->modx->getOption('ms2_payment_payneteasy_failure_id', null, 0)) {
                 $failure = $this->modx->makeUrl(
                     $id,
@@ -483,7 +489,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         $customerFullName = $profile->get('fullname')?:$contacts->receiver;
         $customerFullName = explode(' ', $customerFullName);
         $customerFirstname = $customerFullName[0];
-        $customerLastname = $customerFullName[1];
+        $customerLastname = $customerFullName[1] ?? '';
         $customerAddress1 = $contacts->street . ' ' . $contacts->building . ', ' . $contacts->room;
         $customerCity = $profile->get('city')?:$contacts->city;
         $customerZip = $profile->get('zip')?:$contacts->index;
@@ -567,13 +573,23 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 $this->config['endpoint_id']
             );
         } elseif ($this->config['payment_method'] == 'direct') {
-            $response = $this->getPaynetApi()->saleDirect(
-                $data,
-                $this->config['payment_method'],
-                $this->config['sandbox'],
-                $action_url,
-                $this->config['endpoint_id']
-            );
+            try {
+                $response = $this->getPaynetApi()->saleDirect(
+                    $data,
+                    $this->config['payment_method'],
+                    $this->config['sandbox'],
+                    $action_url,
+                    $this->config['endpoint_id']
+                );
+            } catch (\Exception $e) {
+                // No answer to the card sale: the card may have been charged. The attempt
+                // is kept without a gateway id, so no new sale is sent for the order;
+                // a signed gateway notification can still bring the id.
+                $this->ensurePaymentsTable();
+                $this->modx->prepare("INSERT INTO payneteasy_payments (paynet_order_id, merchant_order_id) VALUES (0, :merchant_order_id)")
+                    ->execute(['merchant_order_id' => (int) $this->order->get('id')]);
+                throw $e;
+            }
         }
 
         // Logging output
@@ -589,7 +605,8 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
         $this->ensurePaymentsTable();
         $sql = "INSERT INTO payneteasy_payments (paynet_order_id, merchant_order_id) VALUES (:paynet_order_id, :merchant_order_id)";
-        $this->modx->prepare($sql)->execute(['paynet_order_id' => $response['paynet-order-id'], 'merchant_order_id' => $response['merchant-order-id']]);
+        // The order is the one this sale was sent for, not a value of the answer
+        $this->modx->prepare($sql)->execute(['paynet_order_id' => $response['paynet-order-id'], 'merchant_order_id' => (int) $this->order->get('id')]);
 
         return $response;
     }
@@ -749,6 +766,9 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 $this->order = $freshOrder;
             }
 
+            // A signed notification may bring the gateway id of a card sale whose answer was lost
+            $this->adoptCallbackAttempt((int) $this->order->get('id'), $_REQUEST);
+
             try {
                 $paymentStatus = $this->getPaymentStatus($this->order->get('id'));
             } catch (\Exception $e) {
@@ -839,9 +859,13 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         if ($statement->execute(['merchant_order_id' => $id_order]))
             $paynet_order_id = $statement->fetchAll(PDO::FETCH_ASSOC);
 
-        if (empty($paynet_order_id[0]['paynet_order_id'])) {
+        if (!isset($paynet_order_id[0]['paynet_order_id'])) {
             // Not a gateway problem: nothing to wait for
             throw new \DomainException('No payment was started for the order');
+        }
+        if ((string) $paynet_order_id[0]['paynet_order_id'] === '0') {
+            // A card sale without an answer: its result is not known yet
+            throw new \Exception('The result of the card sale is not known yet');
         }
 
         // Logging input
@@ -989,35 +1013,80 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
     private function setPayneteasyLogger(): void
     {
         $modx = $this->modx;
-        $modx->setLogTarget([
+        $target = [
             'target' => 'FILE',
             'options' => [
                 // The name is not guessable: the log folder may be open to the web
                 'filename' => 'payneteasy-' . date('d-m-Y') . '-' . substr(hash('sha256', 'payneteasy-log|' . $modx->site_id . '|' . MODX_CORE_PATH), 0, 16) . '.log'
             ]
-        ]);
+        ];
+
+        // The module writes to its own file: the log target and level of MODX for the
+        // rest of the request are left as they were
+        $write = function (int $type, string $message) use ($modx, $target) {
+            $level = $modx->getLogLevel();
+            $modx->setLogLevel($type);
+            $modx->log($type, '[miniShop2:PaynetEasy] ' . $message, $target);
+            $modx->setLogLevel($level);
+        };
 
         $logging = $this->config['logging'];
 
         $this->logger = PaynetEasyLogger::getInstance()
             ->setOption('showCurrentDate', false)
             ->setOption('showLogLevel', false)
-            ->setCustomRecording(function($message) use ($modx) {
-                $type = modX::LOG_LEVEL_ERROR;
-                $modx->setLogLevel($type);
-                $modx->log(
-                    $type,
-                    '[miniShop2:PaynetEasy] ' . $message
-                );
+            ->setCustomRecording(function($message) use ($write) {
+                $write(modX::LOG_LEVEL_ERROR, $message);
             }, PaynetEasyLogger::LOG_LEVEL_ERROR)
-            ->setCustomRecording(function($message) use ($modx, $logging) {
-                $type = modX::LOG_LEVEL_INFO;
-                $modx->setLogLevel($type);
-                if ($logging) $modx->log(
-                    $type,
-                    '[miniShop2:PaynetEasy] ' . $message
-                );
+            ->setCustomRecording(function($message) use ($write, $logging) {
+                if ($logging) $write(modX::LOG_LEVEL_INFO, $message);
             }, PaynetEasyLogger::LOG_LEVEL_DEBUG);
+    }
+
+    /**
+     * TRUE when the latest payment attempt of the order is a card sale without an answer.
+     */
+    private function hasUnknownAttempt(int $orderId): bool
+    {
+        $this->ensurePaymentsTable();
+        $statement = $this->modx->prepare("SELECT paynet_order_id FROM payneteasy_payments WHERE merchant_order_id = :merchant_order_id ORDER BY id DESC LIMIT 1");
+        $statement->execute(['merchant_order_id' => $orderId]);
+        $row = $statement->fetch(PDO::FETCH_ASSOC);
+
+        return $row && (string) $row['paynet_order_id'] === '0';
+    }
+
+    /**
+     * Takes the gateway id from a signed gateway notification for a card sale of the
+     * order whose answer was lost, after a status request confirms it belongs to the order.
+     */
+    private function adoptCallbackAttempt(int $orderId, array $params): void
+    {
+        $field = function (string $name) use ($params): string {
+            return isset($params[$name]) && is_scalar($params[$name]) ? trim((string) $params[$name]) : '';
+        };
+        $paynetOrderId = $field('orderid');
+        $key = trim((string) $this->config['control_key']);
+        if (!$this->hasUnknownAttempt($orderId) || !preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId)
+            || $key === '' || $field('status') === '' || $field('client_orderid') !== (string) $orderId
+            || !hash_equals(sha1($field('status') . $paynetOrderId . $field('client_orderid') . $key), strtolower($field('control')))) {
+            return;
+        }
+
+        $data = ['login' => $this->config['login'], 'client_orderid' => (string) $orderId, 'orderid' => $paynetOrderId];
+        $data['control'] = $this->signStatusRequest($data, $this->config['login'], $key);
+        $response = $this->getPaynetApi()->status(
+            $data,
+            $this->config['payment_method'],
+            $this->config['sandbox'],
+            $this->config['sandbox'] ? $this->config['sandbox_url'] : $this->config['live_url'],
+            $this->config['endpoint_id']
+        );
+        if (trim((string) ($response['merchant-order-id'] ?? '')) === (string) $orderId
+            && trim((string) ($response['paynet-order-id'] ?? '')) === $paynetOrderId) {
+            $this->modx->prepare("UPDATE payneteasy_payments SET paynet_order_id = :paynet_order_id WHERE merchant_order_id = :merchant_order_id AND paynet_order_id = 0")
+                ->execute(['paynet_order_id' => $paynetOrderId, 'merchant_order_id' => $orderId]);
+        }
     }
 
     private function signStatusRequest($requestFields, $login, $merchantControl)
