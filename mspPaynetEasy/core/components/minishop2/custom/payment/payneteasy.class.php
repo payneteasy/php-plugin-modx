@@ -136,11 +136,23 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
             // The sale is started: an unusable status answer sends the customer to the
             // return page, which asks the gateway again
+            $statusFailed = false;
             try {
                 $paymentStatus = $this->getPaymentStatus($this->order->get('id'));
             } catch (\Exception $e) {
                 $this->logger->error(__FUNCTION__ . ' > ' . $e->getMessage() . '; Order id: ' . $this->order->get('id'));
                 $paymentStatus = [];
+                $statusFailed = true;
+            }
+
+            // The payment form is created: when its status cannot be read now, the
+            // customer still goes to the form (the return page checks the result later)
+            if ($statusFailed && $this->config['payment_method'] == 'form' && !empty($payUrl['redirect-url'])) {
+                $this->setOrderProperty('payment_link', $payUrl['redirect-url']);
+                return $this->success('', [
+                    'redirect' => $payUrl['redirect-url'],
+                    'msorder' => $this->order->get('id')
+                ]);
             }
 
             if (trim($paymentStatus['status'] ?? '') == 'processing') {
@@ -759,7 +771,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 throw new \Exception('The approved payment does not match the order amount or currency');
             }
 
-            $this->changePaymentStatus($status);
+            $this->changePaymentStatus($status, $paymentStatus);
 
             if ($status === 'approved') return true;
 
@@ -884,48 +896,67 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
      *
      * @return void
      */
-    private function changePaymentStatus(string $paymentStatus): void
+    private function changePaymentStatus(string $paymentStatus, array $paymentData = []): void
     {
         $currentOrderStatus = (int) $this->order->get('status');
+        $newStatus = (int) $this->modx->getOption('ms2_status_new', null, 1) ?: 1;
         $paidStatus = (int) $this->modx->getOption('ms2_status_paid', null, 2) ?: 2;
         $canceledStatus = (int) $this->modx->getOption('ms2_status_canceled', null, 4) ?: 4;
+        $processingObject = $this->modx->getObject('msOrderStatus', ['rank' => 7777]);
+        $refundedObject = $this->modx->getObject('msOrderStatus', ['rank' => 8888]);
+        $processingStatus = $processingObject ? (int) $processingObject->get('id') : 0;
+        $refundedStatus = $refundedObject ? (int) $refundedObject->get('id') : 0;
 
-        // A paid order is changed only by a refund.
-        if ($currentOrderStatus === $paidStatus && !in_array($paymentStatus, ['approved', 'refunded'], true)) {
-            return;
-        }
-
-        // Declined payment: cancel the order.
-        if (in_array($paymentStatus, ['declined', 'error', 'filtered'], true)) {
-            if ($currentOrderStatus !== $canceledStatus) {
-                $this->ms2->changeOrderStatus($this->order->get('id'), $canceledStatus);
-            }
-            return;
-        }
-        $availableStatuses = [
-            'approved' => [
-                'order_status' => $paidStatus
-            ],
-            'processing' => [
-                'order_status' => (int) $this->modx->getObject('msOrderStatus', ['rank' => 7777])->id
-            ],
-            'refunded' => [
-                'order_status' => (int) $this->modx->getObject('msOrderStatus', ['rank' => 8888])->id
-            ]
+        // The status each payment result sets, and the statuses it may replace: the new
+        // order and the statuses of the module. A status the shop has moved the order
+        // to (shipped, returned, its own ones) is not changed by a repeated return.
+        $transitions = [
+            'approved'   => [$paidStatus, [$newStatus, $processingStatus]],
+            'processing' => [$processingStatus, [$newStatus]],
+            'declined'   => [$canceledStatus, [$newStatus, $processingStatus]],
+            'error'      => [$canceledStatus, [$newStatus, $processingStatus]],
+            'filtered'   => [$canceledStatus, [$newStatus, $processingStatus]],
+            'refunded'   => [$refundedStatus, [$paidStatus]],
         ];
 
-        $orderStatusData = $availableStatuses[$paymentStatus] ?? [];
-
-        if (!empty($orderStatusData)) {
-            if ($currentOrderStatus !== (int) $orderStatusData['order_status']) {
-                $this->ms2->changeOrderStatus(
-                    $this->order->get('id'),
-                    $orderStatusData['order_status']
-                );
-                if (isset($orderStatusData['fnc'])) $orderStatusData['fnc']();
-            }
-        } else {
+        if (!isset($transitions[$paymentStatus])) {
             throw new \Exception($this->modx->lexicon('ms2_payment_payneteasy_unsuccessful_payment_message'));
+        }
+
+        [$targetStatus, $fromStatuses] = $transitions[$paymentStatus];
+        if ($targetStatus === 0 || $currentOrderStatus === $targetStatus) {
+            return;
+        }
+
+        $result = in_array($currentOrderStatus, $fromStatuses, true)
+            ? $this->ms2->changeOrderStatus($this->order->get('id'), $targetStatus)
+            : 'the order has the status ' . $currentOrderStatus . ', which the module does not change';
+
+        if ($result !== true) {
+            $this->logger->error(sprintf(
+                __FUNCTION__ . ' > the order status is not changed for the payment status %s: %s; Order id: %s;',
+                $paymentStatus,
+                is_scalar($result) ? $result : 'error',
+                $this->order->get('id')
+            ));
+
+            // Money taken for an order the shop has closed before it was paid: the
+            // merchant must see it. An order paid earlier and moved on by the shop
+            // (sent, completed) is not reported again.
+            $wasPaid = $this->modx->getCount('msOrderLog', [
+                'order_id' => (int) $this->order->get('id'),
+                'action' => 'status',
+                'entry' => $paidStatus,
+            ]) > 0;
+            if ($paymentStatus === 'approved' && !$wasPaid) {
+                $paynetId = trim((string) ($paymentData['paynet-order-id'] ?? ''));
+                $this->setOrderProperty('payneteasy_unrecorded_payment', $paynetId);
+                $this->modx->log(\modX::LOG_LEVEL_ERROR, sprintf(
+                    'PaynetEasy: the payment %s of order %s is approved, but the order status could not be set to paid. Check the order and refund the payment if needed.',
+                    $paynetId,
+                    $this->order->get('id')
+                ));
+            }
         }
     }
 
