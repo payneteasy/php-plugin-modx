@@ -28,7 +28,8 @@ $tmp = [
     ],
     'control_key' => [
         'value' => '',
-        'xtype' => 'textfield',
+        // Not shown in the settings list
+        'xtype' => 'text-password',
         'area' => 'ms2_payment',
     ],
     'endpoint_id' => [
