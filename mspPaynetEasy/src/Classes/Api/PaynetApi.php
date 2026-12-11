@@ -72,7 +72,14 @@ class PaynetApi extends Request
 
         curl_setopt($curl, CURLOPT_POSTFIELDS, http_build_query($data));
 
+        $error_message = '';
+        $error_code    = 0;
+
         $response = curl_exec($curl);
+
+        // The request left if the TLS connection was ready or request data was sent
+        $sent = curl_getinfo($curl, CURLINFO_APPCONNECT_TIME) > 0
+             || curl_getinfo($curl, CURLINFO_REQUEST_SIZE) > 0;
 
         if(curl_errno($curl))
         {
@@ -83,14 +90,22 @@ class PaynetApi extends Request
         {
             $error_code     = curl_getinfo($curl, CURLINFO_HTTP_CODE);
             $error_message  = "Error occurred. HTTP code: '{$error_code}'";
+            // A 4xx answer: the gateway did not accept the request, there is no payment
+            $sent           = $sent && !($error_code >= 400 && $error_code < 500);
         }
 
-        curl_close($curl);
+        // Since PHP 8.0 the handle is closed by itself; curl_close() is deprecated since 8.5
+        if (PHP_VERSION_ID < 80000)
+        {
+            curl_close($curl);
+        }
 
         if (!empty($error_message))
         {
             throw new PayneteasyException($error_message, [
-                'response' => $error_code
+                'response' => $error_code,
+                // False: the request never left, there is no payment
+                'request_sent' => $sent
             ]);
         }
 
