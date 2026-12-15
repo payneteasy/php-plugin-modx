@@ -25,6 +25,13 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
     // The last receive() got no final result (see isResultPending())
     private bool $resultPending = false;
 
+    // True when the last receive() found a card sale whose answer was lost
+    private bool $resultUnknown = false;
+
+    // True when the last receive() did not finish its work (the order was locked by another
+    // request, the gateway or the database failed): a gateway notification must come again
+    private bool $retryCallback = false;
+
     /**
      * PaynetEasy constructor.
      *
@@ -202,6 +209,21 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
             // Set parameters and context
             $params['msorder'] = (int) $this->order->get('id');
+
+            // A card sale of the order may have been made (its answer was lost): the customer
+            // goes to the return page, which says that the result is not known yet,
+            // instead of a failure page that could make them pay a second time
+            $unknown = false;
+            try {
+                $unknown = $params['msorder'] > 0 && $this->hasUnknownAttempt($params['msorder']);
+            } catch (\Throwable $markError) {
+                $this->logger->error(__FUNCTION__ . ' > the mark of the sale could not be read: ' . $markError->getMessage() . '; Order id: ' . $params['msorder']);
+            }
+            if ($unknown) {
+                return $this->error($this->modx->lexicon('ms2_payment_payneteasy_unknown_result_message'), [
+                    'redirect' => $this->getReturnUrl($params['msorder'])
+                ]);
+            }
 
             // Get failure url page (the site start page when none is set)
             $failure = $this->modx->getOption('site_url');
@@ -545,7 +567,8 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
             'redirect_success_url' => $returnUrl,
             'redirect_fail_url' => $returnUrl,
             'redirect_url' => $returnUrl,
-            'server_callback_url' => $returnUrl,
+            // The notification of the gateway is told apart from the customer return by this flag
+            'server_callback_url' => $returnUrl . '&callback=1',
         ];
         $data['control'] = $this->signPaymentRequest($data, $this->config['endpoint_id'], $this->config['control_key']);
 
@@ -788,6 +811,8 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
     {
         $this->order = $order;
         $this->resultPending = false;
+        $this->resultUnknown = false;
+        $this->retryCallback = false;
 
         // The customer return and the gateway callback come at the same time:
         // one request at a time checks and changes an order.
@@ -802,6 +827,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
                 $paid = $this->isOrderPaid();
                 $this->resultPending = !$paid;
+                $this->retryCallback = true;
 
                 return $paid;
             }
@@ -838,6 +864,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
             // A sale without an answer has no result to apply
             if ($status === 'unknown') {
+                $this->resultUnknown = true;
                 return false;
             }
 
@@ -847,7 +874,8 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 // An already paid order stays paid; an unpaid one is not marked paid
                 if ((int) $this->order->get('status') === $paidStatus) return true;
 
-                throw new \Exception('The approved payment does not match the order amount or currency');
+                // A final answer of the gateway: asking again does not change it
+                throw new \DomainException('The approved payment does not match the order amount or currency');
             }
 
             $this->changePaymentStatus($status, $paymentStatus);
@@ -871,6 +899,9 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
 
             // An error (network, gateway, unknown status) says nothing about the
             // payment: leave the order status unchanged.
+            if (!$e instanceof \DomainException) {
+                $this->retryCallback = true;
+            }
         } finally {
             if ($locked) {
                 $this->releaseLock($lockName);
@@ -889,6 +920,24 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
     public function isResultPending(): bool
     {
         return $this->resultPending;
+    }
+
+    /**
+     * True when the last receive() found a card sale of the order whose answer was lost:
+     * the card may have been charged, the result comes only with the gateway notification.
+     */
+    public function isResultUnknown(): bool
+    {
+        return $this->resultUnknown;
+    }
+
+    /**
+     * True when the last receive() did not finish: a gateway notification is answered so
+     * that the gateway sends it again.
+     */
+    public function shouldRetryCallback(): bool
+    {
+        return $this->retryCallback;
     }
 
     /**
@@ -924,6 +973,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         }
         if ((string) $paynet_order_id[0]['paynet_order_id'] === '0') {
             // A card sale without an answer: its result is not known yet
+            $this->resultUnknown = true;
             throw new \Exception('The result of the card sale is not known yet');
         }
 

@@ -19,5 +19,6 @@ $_lang['ms2_payment_payneteasy_error_email_desc'] = 'There was an error when cre
 $_lang['ms2_payment_payneteasy_error_email_error'] = 'An error occurred while trying to send the email';
 $_lang['ms2_payment_payneteasy_delivery'] = 'Delivery';
 $_lang['ms2_payment_payneteasy_unsuccessful_payment_message'] = 'Unsuccessful payment';
+$_lang['ms2_payment_payneteasy_unknown_result_message'] = 'The result of the payment is not known yet. Please do not pay for the order again: the shop will check the payment and contact you.';
 $_lang['ms2_payment_payneteasy_processing_message'] = 'The payment is being processed. This page will refresh in a few seconds; please do not pay again.';
 $_lang['ms2_payment_payneteasy_url_fetch_error'] = 'Payment URL fetch error.';
