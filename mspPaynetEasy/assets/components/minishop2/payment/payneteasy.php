@@ -37,6 +37,11 @@ $neutralMessage = $modx->lexicon('ms2_payment_payneteasy_unsuccessful_payment_me
 $orderId = '';
 $mode = $_REQUEST['mode'] ?? '';
 $requestData = [];
+// The gateway notification comes to the return address with callback=1 (orders paid
+// before 1.1.12 get it without the flag and are answered like a customer return)
+$isCallback = false;
+// True once the request carries the token of an existing order of this payment method
+$authorized = false;
 // Only the return address is served: the customer return and the gateway
 // notification both come to it (mode=return) with the token of the order.
 if ($mode === 'return') {
@@ -47,6 +52,8 @@ if ($mode === 'return') {
         $mode . ': ',
         ['request_data' => PaynetEasy::gatewayLogFields($requestData)]
     );
+
+    $isCallback = isset($_GET['callback']) && is_scalar($_GET['callback']) && (string) $_GET['callback'] === '1';
 
     $orderId = (string) ($_REQUEST['client_orderid'] ?? $requestData['client_orderid'] ?? '');
     if (!ctype_digit($orderId)) {
@@ -84,8 +91,32 @@ try {
     if (empty($payment) || $payment->get('class') !== 'PaynetEasy') {
         throw new \Exception('Order not found.');
     }
+    $authorized = true;
 
     $receive = $handler->receive($order);
+
+    // The gateway stops sending a notification only after HTTP 200: it gets 200 when the
+    // result is applied, and an error when it was not (the order is being processed by
+    // another request, the gateway could not be asked), so that it sends it again
+    if ($isCallback) {
+        header('Cache-Control: no-store');
+        if ($handler->shouldRetryCallback() || (!$receive && $handler->isResultPending())) {
+            http_response_code(503);
+            header('Retry-After: 60');
+            exit('RETRY');
+        }
+        exit('OK');
+    }
+
+    // A card sale whose answer was lost: the card may have been charged. The customer is
+    // told not to pay again; the result comes with the gateway notification
+    if (!$receive && $handler->isResultUnknown()) {
+        header('Cache-Control: no-store');
+        echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex"></head><body><p>'
+            . htmlspecialchars($modx->lexicon('ms2_payment_payneteasy_unknown_result_message'), ENT_QUOTES, 'UTF-8')
+            . '</p></body></html>';
+        exit;
+    }
 
     // The payment is still in progress (or the gateway did not answer): the customer
     // waits on a page that asks again in a few seconds, instead of a failure page
@@ -119,7 +150,7 @@ try {
     // Redirect to the determined URL
     $modx->sendRedirect($receive ? $success : $failure);
 
-} catch (\Exception $e) {
+} catch (\Throwable $e) {
 
     // Handle exception and log the details
     $handler->logger->error(sprintf(
@@ -127,6 +158,16 @@ try {
         $e->getMessage(),
         $orderId ?: ''
     ));
+
+    // A notification for an order of this payment method that failed here is sent again
+    // by the gateway; a request without the token of an order is refused
+    if ($isCallback) {
+        http_response_code($authorized ? 503 : 400);
+        if ($authorized) {
+            header('Retry-After: 60');
+        }
+        exit($authorized ? 'RETRY' : 'ERROR');
+    }
 
     // The visitor sees a neutral page only
     die(htmlspecialchars($neutralMessage, ENT_QUOTES, 'UTF-8') . ' <a href="/">Go Home</a>');
