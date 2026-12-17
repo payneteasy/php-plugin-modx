@@ -529,6 +529,11 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         // Return url: the gateway and the customer come back to it with the order id and the token
         $returnUrl = $this->getReturnUrl((int) $this->order->get('id'));
 
+        // The card is taken only from a request over https: it is never sent on in clear text
+        if ($this->config['payment_method'] == 'direct' && !$this->isHttpsRequest()) {
+            throw new \Exception('The card form was sent without https; no sale is sent');
+        }
+
         $payneteasy_card_number       = $_POST['credit_card_number']??'';
         $payneteasy_card_expiry_month = $_POST['expire_month']??'';
         $payneteasy_card_expiry_year  = $_POST['expire_year']??'';
@@ -643,7 +648,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         // answered with an error of its own: the mark of the sale is removed; any other answer
         // without an id keeps it (the sale may exist).
         if (empty($response['paynet-order-id'])) {
-            if ($markerId && trim((string) ($response['type'] ?? '')) === 'validation-error') {
+            if ($markerId && in_array(trim((string) ($response['type'] ?? '')), ['validation-error', 'error'], true)) {
                 $this->modx->exec("DELETE FROM payneteasy_payments WHERE id = " . $markerId . " AND paynet_order_id = 0");
             } elseif ($markerId) {
                 $this->setOrderProperty('payneteasy_unknown_result', 'The gateway answered the card payment request without a payment id at ' . date('Y-m-d H:i:s') . '. The payment may have been made: check it in the PaynetEasy merchant interface before any action with the order.');
@@ -868,11 +873,26 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                 return false;
             }
 
+            // The last operation of the payment is a refund or a chargeback: a final answer that
+            // leaves the order as it is; the merchant gets a note in the order
+            if ($status === 'reversed') {
+                $this->setOrderProperty('payneteasy_reversal', 'The last operation of the payment ' . preg_replace('/\D+/', '', (string) ($paymentStatus['paynet-order-id'] ?? '')) . ' is a refund or a chargeback. The order status was not changed: check the payment in the PaynetEasy merchant interface.');
+                return $this->isOrderPaid();
+            }
+
             if ($status === 'approved' && !$this->isPaidInFull($paymentStatus)) {
                 $paidStatus = (int) $this->modx->getOption('ms2_status_paid', null, 2) ?: 2;
 
                 // An already paid order stays paid; an unpaid one is not marked paid
                 if ((int) $this->order->get('status') === $paidStatus) return true;
+
+                // The money is taken for another amount or currency: the merchant checks it
+                $this->setOrderProperty('payneteasy_amount_mismatch', 'The payment ' . preg_replace('/\D+/', '', (string) ($paymentStatus['paynet-order-id'] ?? '')) . ' was approved for '
+                    . preg_replace('/[^0-9.]/', '', (string) ($paymentStatus['amount'] ?? '')) . ' ' . preg_replace('/[^A-Za-z]/', '', (string) ($paymentStatus['currency'] ?? ''))
+                    . ', which is not the total of the order. The order was not marked as paid: check the payment.');
+
+                // The money is taken: the customer is told not to pay again
+                $this->resultUnknown = true;
 
                 // A final answer of the gateway: asking again does not change it
                 throw new \DomainException('The approved payment does not match the order amount or currency');
@@ -1018,6 +1038,14 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
             throw new \Exception('The gateway status does not name this order and payment');
         }
 
+        // Without a request serial number the gateway answers with the last operation of the
+        // payment: a refund or a chargeback is not the sale, whatever its own status (an explicit
+        // refunded status keeps its own meaning)
+        $type = strtolower(trim((string) ($response['transaction-type'] ?? '')));
+        if ($type !== '' && $type !== 'sale' && trim((string) ($response['status'] ?? '')) !== 'refunded') {
+            $response['status'] = 'reversed';
+        }
+
         return $response;
     }
 
@@ -1089,8 +1117,31 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
                     $paynetId,
                     $this->order->get('id')
                 ));
+
+                // The order waits for this payment and the shop did not record it: the gateway
+                // notification is answered with an error and comes again, the customer is told
+                // that the result is not known yet
+                if (in_array($currentOrderStatus, $fromStatuses, true)) {
+                    $this->resultUnknown = true;
+                    throw new \RuntimeException('The approved payment was not recorded in the order');
+                }
             }
         }
+    }
+
+
+    /**
+     * Whether the request came over https: the TLS state of the server, the scheme MODX itself
+     * found for this request, or the https address of the site set by the merchant (a site
+     * behind a proxy that ends TLS). A header of the request alone is not trusted.
+     */
+    private function isHttpsRequest(): bool
+    {
+        $https = strtolower((string) ($_SERVER['HTTPS'] ?? ''));
+
+        return ($https !== '' && $https !== 'off')
+            || (defined('MODX_URL_SCHEME') && MODX_URL_SCHEME === 'https://')
+            || stripos((string) $this->modx->getOption('site_url'), 'https://') === 0;
     }
 
 
