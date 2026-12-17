@@ -28,7 +28,20 @@ $modx->lexicon->load('minishop2:default');
  *
  * Initialize the payment handler.
  */
-$handler = new PaynetEasy($modx->newObject(msPayment::class));
+try {
+    $handler = new PaynetEasy($modx->newObject(msPayment::class));
+} catch (\Throwable $e) {
+    // The module cannot work now (settings, database): the gateway sends its notification
+    // again, the visitor gets a neutral text
+    $modx->log(modX::LOG_LEVEL_ERROR, 'PaynetEasy: the payment handler was not created (' . get_class($e) . ')');
+    header('Cache-Control: no-store');
+    if (isset($_GET['callback']) && is_scalar($_GET['callback']) && (string) $_GET['callback'] === '1') {
+        http_response_code(503);
+        header('Retry-After: 60');
+        exit('RETRY');
+    }
+    die(htmlspecialchars($modx->lexicon('ms2_payment_payneteasy_unsuccessful_payment_message'), ENT_QUOTES, 'UTF-8') . ' <a href="/">Go Home</a>');
+}
 
 // Text for the visitors. The details of an error go to the log only.
 $neutralMessage = $modx->lexicon('ms2_payment_payneteasy_unsuccessful_payment_message');

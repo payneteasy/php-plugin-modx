@@ -15,7 +15,13 @@ $modx->lexicon->load('minishop2:default');
 
 $orderId = (string) ($_GET['orderId'] ?? '');
 
-$handler = new PaynetEasy($modx->newObject(msPayment::class));
+try {
+    $handler = new PaynetEasy($modx->newObject(msPayment::class));
+} catch (\Throwable $e) {
+    $modx->log(modX::LOG_LEVEL_ERROR, 'PaynetEasy: the payment handler was not created (' . get_class($e) . ')');
+    header('Cache-Control: no-store');
+    die(htmlspecialchars($modx->lexicon('ms2_payment_payneteasy_unsuccessful_payment_message'), ENT_QUOTES, 'UTF-8'));
+}
 
 if (!ctype_digit($orderId) || !$handler->hasDirectPage((int) $orderId)) {
     http_response_code(404);
