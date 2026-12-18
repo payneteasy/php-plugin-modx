@@ -138,6 +138,18 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
             $returnUrl = $this->getReturnUrl((int) $this->order->get('id'));
 
             // A card sale of the order got no answer: it may have been made, no new sale
+            // (the gateway is asked for it by the order number first). A sale found there is the
+            // payment of the order: the return page shows its result, no new sale is sent.
+            // A parallel request may have attached it meanwhile: a mark that is gone while an attempt
+            // with a gateway id exists is a found sale too.
+            if ($this->hasUnknownAttempt((int) $this->order->get('id'))
+                    && ($this->resolveLostSale($this->order)
+                        || (!$this->hasUnknownAttempt((int) $this->order->get('id')) && $this->hasAttemptWithGatewayId((int) $this->order->get('id'))))) {
+                return $this->success('', [
+                    'redirect' => $returnUrl,
+                    'msorder' => $this->order->get('id')
+                ]);
+            }
             if ($this->hasUnknownAttempt((int) $this->order->get('id'))) {
                 throw new \Exception($this->modx->lexicon('ms2_payment_payneteasy_unsuccessful_payment_message'));
             }
@@ -606,8 +618,12 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
             // The sale is marked before its request leaves: if the answer is lost, the order is
             // not paid again, and a signed gateway notification can still bring the id
             $this->ensurePaymentsTable();
-            $inserted = $this->modx->prepare("INSERT INTO payneteasy_payments (paynet_order_id, merchant_order_id) VALUES (0, :merchant_order_id)")
-                ->execute(['merchant_order_id' => (int) $this->order->get('id')]);
+            // Without the column of the mark time the mark is written as before
+            $inserted = $this->hasCreatedColumn()
+                ? $this->modx->prepare("INSERT INTO payneteasy_payments (paynet_order_id, merchant_order_id, created) VALUES (0, :merchant_order_id, :created)")
+                    ->execute(['merchant_order_id' => (int) $this->order->get('id'), 'created' => time()])
+                : $this->modx->prepare("INSERT INTO payneteasy_payments (paynet_order_id, merchant_order_id) VALUES (0, :merchant_order_id)")
+                    ->execute(['merchant_order_id' => (int) $this->order->get('id')]);
             $markerId = (int) $this->modx->lastInsertId();
             if (!$inserted || $markerId <= 0) {
                 // No mark, no sale: the answer could not be tied to the order
@@ -711,6 +727,12 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         $stmt = $this->modx->query("SHOW COLUMNS FROM payneteasy_payments LIKE 'id'");
         if ($stmt && !$stmt->fetch(PDO::FETCH_ASSOC)) {
             $this->modx->exec("ALTER TABLE payneteasy_payments ADD id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY");
+        }
+
+        // The time of the mark of a card sale without an answer (0: a mark of an earlier version)
+        $stmt = $this->modx->query("SHOW COLUMNS FROM payneteasy_payments LIKE 'created'");
+        if ($stmt && !$stmt->fetch(PDO::FETCH_ASSOC)) {
+            $this->modx->exec("ALTER TABLE payneteasy_payments ADD created int unsigned NOT NULL DEFAULT 0");
         }
     }
 
@@ -1240,6 +1262,156 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         // signed gateway notification brings its id: miniShop2 sends an order once, so a
         // second sale could only charge the customer twice
         return $this->hasMarkerRow($orderId);
+    }
+
+    /**
+     * A card sale of the order without an answer (a mark without a gateway id): the gateway is
+     * asked for the sale by the order number (a status request without the gateway id), under
+     * the lock of the order. Called for the customer; a signed gateway notification brings the
+     * id of its sale itself.
+     * - A sale of this order that the order does not know yet, of the order amount and currency,
+     *   created around the time of the mark, gets the mark; its result is applied as usual.
+     * - When the gateway has no other sale of the order and the mark is at least 30 minutes old,
+     *   the marks are removed.
+     * - Any other answer (several sales with this number, no answer) leaves the mark.
+     * The merchant gets a note in the order properties.
+     */
+    public function resolveLostSale(msOrder $order): bool
+    {
+        $attached = false;
+        $orderId = (int) $order->get('id');
+        if ($orderId <= 0 || !$this->hasCreatedColumn() || !$this->hasMarkerRow($orderId)) {
+            return false;
+        }
+
+        $lockName = $this->getLockName('order_' . $orderId);
+        if (!$this->getLock($lockName, 30)) {
+            return false;
+        }
+
+        // The order of the request may not be set yet (the return page asks before receive())
+        $previous = isset($this->order) ? $this->order : null;
+        $this->order = $order;
+        try {
+            $statement = $this->modx->prepare("SELECT id, created FROM payneteasy_payments WHERE merchant_order_id = :merchant_order_id AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1");
+            $statement->execute(['merchant_order_id' => $orderId]);
+            $mark = $statement->fetch(PDO::FETCH_ASSOC);
+            if (!$mark) {
+                return $attached;
+            }
+
+            // A mark of an earlier version has no time (0). At its first lookup it gets the time of that
+            // lookup, stored minus 10^9 seconds so that it stays known as an old mark: the time of its
+            // lost request is not known, so no sale is attached to it, and the 30 minutes run from the
+            // first lookup. A real time is always above 10^9 (2001).
+            $since = (int) $mark['created'];
+            $legacy = $since < 1000000000;
+            if ($since <= 0) {
+                $since = time();
+                $this->modx->prepare("UPDATE payneteasy_payments SET created = :created WHERE id = :id")->execute(['created' => $since - 1000000000, 'id' => (int) $mark['id']]);
+            } elseif ($legacy) {
+                $since += 1000000000;
+            }
+
+            $login = (string) $this->config['login'];
+            $data = ['login' => $login, 'client_orderid' => (string) $orderId];
+            $data['control'] = $this->signString($login . $orderId, $this->config['control_key']);
+            try {
+                $response = $this->getPaynetApi()->status(
+                    $data,
+                    $this->config['payment_method'],
+                    $this->config['sandbox'],
+                    $this->config['sandbox'] ? $this->config['sandbox_url'] : $this->config['live_url'],
+                    $this->config['endpoint_id']
+                );
+            } catch (\Throwable $e) {
+                $this->logger->error(__FUNCTION__ . ' > the sale was not looked up (' . get_class($e) . '); Order id: ' . $orderId);
+                return $attached;
+            }
+
+            $field = function (string $name) use ($response): string {
+                return isset($response[$name]) && is_scalar($response[$name]) ? trim((string) $response[$name]) : '';
+            };
+            if ($field('merchant-order-id') !== (string) $orderId) {
+                return $attached;
+            }
+
+            $paynetOrderId = $field('paynet-order-id');
+            $known = preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId) && $this->hasAttemptWithId($orderId, $paynetOrderId);
+
+            if (preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId) && !$known) {
+                // The same order number may belong to another shop on the endpoint or to an old
+                // database: only the sale of the amount and currency of this order, created around
+                // the time of its mark, is taken (the gateway gives the time with its zone)
+                $created = strtotime($field('transaction-date'));
+                if ($legacy || strtolower($field('transaction-type')) !== 'sale' || !$this->isPaidInFull((array) $response)
+                    || !$created || $created < $since - 600 || $created > $since + 3600) {
+                    $this->setOrderProperty('payneteasy_lookup', 'The payment ' . $paynetOrderId . ' with the number of this order was found in the gateway, but it is not the sale of the request of this order (operation, amount, currency or time). It was not attached: check the payments in the PaynetEasy merchant interface.');
+                    return $attached;
+                }
+
+                $update = $this->modx->prepare("UPDATE payneteasy_payments SET paynet_order_id = :paynet_order_id WHERE id = :id AND paynet_order_id = 0");
+                // Another request may have taken the mark meanwhile: then it is not this one's
+                if (!$update || !$update->execute(['paynet_order_id' => $paynetOrderId, 'id' => (int) $mark['id']]) || $update->rowCount() < 1) {
+                    return $attached;
+                }
+                $this->setOrderProperty('payneteasy_lookup', 'The card payment ' . $paynetOrderId . ' of this order, whose request got no answer, was found in the gateway and attached to the order.');
+                $attached = true;
+                return $attached;
+            }
+
+            // The only sale of this number is an attempt the order knows (several sales are
+            // answered without an id), or the gateway has no sale of the order
+            $none = $known || ($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND');
+            if (!$none) {
+                $this->logger->error(__FUNCTION__ . ' > the sale was not found by the order number: '
+                    . preg_replace('/[^A-Za-z0-9_ .:-]/', '', substr($field('status') . ' ' . $field('error-message'), 0, 120)) . '; Order id: ' . $orderId);
+                return $attached;
+            }
+            if (time() - $since < 1800) {
+                return $attached;
+            }
+
+            // The checked mark and older ones: a mark written meanwhile stays
+            $this->modx->prepare("DELETE FROM payneteasy_payments WHERE merchant_order_id = :merchant_order_id AND paynet_order_id = 0 AND id <= :id")
+                ->execute(['merchant_order_id' => $orderId, 'id' => (int) $mark['id']]);
+            $this->setOrderProperty('payneteasy_lookup', 'The card payment request of this order got no answer, and the gateway has no payment of it.');
+        } catch (\Throwable $e) {
+            $this->logger->error(__FUNCTION__ . ' > ' . get_class($e) . '; Order id: ' . $orderId);
+        } finally {
+            if ($previous !== null) {
+                $this->order = $previous;
+            }
+            $this->releaseLock($lockName);
+        }
+
+        return $attached;
+    }
+
+    /**
+     * TRUE when the order has an attempt with a gateway id
+     */
+    private function hasAttemptWithGatewayId(int $orderId): bool
+    {
+        $statement = $this->modx->prepare("SELECT id FROM payneteasy_payments WHERE merchant_order_id = :merchant_order_id AND paynet_order_id > 0 LIMIT 1");
+        $statement->execute(['merchant_order_id' => $orderId]);
+
+        return (bool) $statement->fetch(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * TRUE when the attempts table has the column of the mark time (added by the update or here)
+     */
+    private function hasCreatedColumn(): bool
+    {
+        static $has = null;
+        if ($has === null) {
+            $this->ensurePaymentsTable();
+            $stmt = $this->modx->query("SHOW COLUMNS FROM payneteasy_payments LIKE 'created'");
+            $has = $stmt && (bool) $stmt->fetch(PDO::FETCH_ASSOC);
+        }
+
+        return $has;
     }
 
     /**
