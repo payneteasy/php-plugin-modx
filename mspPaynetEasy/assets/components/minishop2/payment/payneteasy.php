@@ -106,6 +106,12 @@ try {
     }
     $authorized = true;
 
+    // A card sale without an answer: for the customer the gateway is asked for it by the order
+    // number (a gateway notification brings the id of its sale itself)
+    if (!$isCallback) {
+        $handler->resolveLostSale($order);
+    }
+
     $receive = $handler->receive($order);
 
     // The gateway stops sending a notification only after HTTP 200: it gets 200 when the
