@@ -112,14 +112,21 @@ try {
         $handler->resolveLostSale($order);
     }
 
+    $handler->setCallback($isCallback);
     $receive = $handler->receive($order);
 
     // The gateway stops sending a notification only after HTTP 200: it gets 200 when the
     // result is applied, and an error when it was not (the order is being processed by
-    // another request, the gateway could not be asked), so that it sends it again
+    // another request, the gateway could not be asked), so that it sends it again. A decline
+    // that waits for another attempt of the order is processed: that attempt brings its own result.
     if ($isCallback) {
         header('Cache-Control: no-store');
-        if ($handler->shouldRetryCallback() || (!$receive && $handler->isResultPending())) {
+        // A notification that does not name a payment of this order (or is not signed) is refused
+        if ($handler->isForeignCallback()) {
+            http_response_code(400);
+            exit('ERROR');
+        }
+        if ($handler->shouldRetryCallback() || (!$receive && $handler->isResultPending() && !$handler->isWaitingForOtherAttempt())) {
             http_response_code(503);
             header('Retry-After: 60');
             exit('RETRY');
@@ -139,10 +146,25 @@ try {
 
     // The payment is still in progress (or the gateway did not answer): the customer
     // waits on a page that asks again in a few seconds, instead of a failure page
-    // that could make them pay a second time
+    // that could make them pay a second time. The page counts its refreshes in the
+    // address and stops after 60 of them (about 5 minutes).
     if (!$receive && $handler->isResultPending()) {
+        // The 3-D Secure form of the sale is ready and this session may show it
+        $challenge = $handler->getChallengeAttempt();
+        if ($challenge !== '' && $handler->hasDirectPage((int) $orderId, $challenge)) {
+            $modx->sendRedirect($handler->getDirectPageUrl((int) $orderId, false));
+            exit;
+        }
         header('Cache-Control: no-store');
-        $self = $handler->getReturnUrl((int) $orderId);
+        $wait = isset($_GET['wait']) && is_scalar($_GET['wait']) && ctype_digit((string) $_GET['wait'])
+            ? min((int) $_GET['wait'], 60) : 0;
+        if ($wait >= 60) {
+            echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex"></head><body><p>'
+                . htmlspecialchars($modx->lexicon('ms2_payment_payneteasy_unknown_result_message'), ENT_QUOTES, 'UTF-8')
+                . '</p></body></html>';
+            exit;
+        }
+        $self = $handler->getReturnUrl((int) $orderId) . '&wait=' . ($wait + 1);
         echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex">'
             . '<meta http-equiv="refresh" content="5;url=' . htmlspecialchars($self, ENT_QUOTES, 'UTF-8') . '"></head><body><p>'
             . htmlspecialchars($modx->lexicon('ms2_payment_payneteasy_processing_message'), ENT_QUOTES, 'UTF-8')
