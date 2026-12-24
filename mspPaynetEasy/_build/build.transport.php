@@ -271,14 +271,52 @@ $cardPlugin = $modx->newObject('modPlugin');
 $cardPlugin->set('name', $cardPluginName);
 $cardPlugin->set('description', 'PaynetEasy: keeps card data out of the order storage');
 $cardPlugin->set('plugincode', '
-    $cardFields = ["credit_card_number", "card_printed_name", "expire_month", "expire_year", "cvv2"];
+    $cardFields = ["credit_card_number", "card_printed_name", "expire_month", "expire_year", "cvv2", "payneteasy_card_token"];
+    // The card form token of this session (32 hex characters), or null
+    $sessionToken = isset($_SESSION["payneteasy_card_token"]) && is_string($_SESSION["payneteasy_card_token"]) && strlen($_SESSION["payneteasy_card_token"]) === 32
+        ? $_SESSION["payneteasy_card_token"] : null;
     switch ($modx->event->name) {
+        case "OnWebPagePrerender":
+            // A page with the card fields gets a hidden token of this session after the card number
+            // field: the order form is taken with a card only with it
+            $output = $modx->resource ? $modx->resource->_output : "";
+            if (is_string($output) && stripos($output, "credit_card_number") !== false
+                    && preg_match("/<input\b[^>]*(?<![\w-])name\s*=\s*[\x22\x27]?credit_card_number(?![\w-])[^>]*>/i", $output, $match, PREG_OFFSET_CAPTURE)) {
+                if ($sessionToken === null) {
+                    $sessionToken = bin2hex(random_bytes(16));
+                    $_SESSION["payneteasy_card_token"] = $sessionToken;
+                }
+                $end = $match[0][1] + strlen($match[0][0]);
+                $modx->resource->_output = substr($output, 0, $end)
+                    . "<input type=\x22hidden\x22 name=\x22payneteasy_card_token\x22 value=\x22" . $sessionToken . "\x22>"
+                    . substr($output, $end);
+            }
+            break;
         case "msOnBeforeAddToOrder":
             if (in_array($key, $cardFields, true)) {
                 $modx->event->returnedValues["value"] = "";
             }
             break;
         case "msOnSubmitOrder":
+            // An order with the direct card payment is taken only from the order form of this session
+            // (with its token): otherwise no order is created and the customer keeps the cart. A session
+            // without a token (no page of it got one) is taken as before; the payment handler logs it.
+            $paymentId = is_array($data) && isset($data["payment"]) && is_scalar($data["payment"]) ? (int) $data["payment"] : 0;
+            if ($paymentId <= 0 && isset($order) && is_object($order) && method_exists($order, "get")) {
+                $stored = $order->get();
+                $paymentId = is_array($stored) && isset($stored["payment"]) && is_scalar($stored["payment"]) ? (int) $stored["payment"] : 0;
+            }
+            if ($sessionToken !== null && $paymentId > 0 && (string) $modx->getOption("ms2_payment_payneteasy_payment_method") === "direct") {
+                $payment = $modx->getObject("msPayment", ["id" => $paymentId]);
+                $given = $_POST["payneteasy_card_token"] ?? null;
+                if ($payment && $payment->get("class") === "PaynetEasy"
+                        && !(is_string($given) && hash_equals($sessionToken, $given))) {
+                    $modx->lexicon->load("minishop2:default");
+                    $text = $modx->lexicon("ms2_payment_payneteasy_unsuccessful_payment_message");
+                    $modx->event->output($text !== "ms2_payment_payneteasy_unsuccessful_payment_message" ? $text : "Unsuccessful payment");
+                    break;
+                }
+            }
             if (is_array($data)) {
                 foreach ($cardFields as $field) {
                     unset($data[$field]);
@@ -290,7 +328,7 @@ $cardPlugin->set('plugincode', '
 ');
 $cardPlugin->set('disabled', 0);
 if ($cardPlugin->save()) {
-    foreach (['msOnBeforeAddToOrder', 'msOnSubmitOrder'] as $cardEvent) {
+    foreach (['msOnBeforeAddToOrder', 'msOnSubmitOrder', 'OnWebPagePrerender'] as $cardEvent) {
         $pluginEvent = $modx->newObject('modPluginEvent');
         $pluginEvent->set('pluginid', $cardPlugin->get('id'));
         $pluginEvent->set('event', $cardEvent);

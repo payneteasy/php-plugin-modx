@@ -45,6 +45,13 @@ $waitPage = function () use ($orderId, $checks, $handler, $modx) {
         . htmlspecialchars($self, ENT_QUOTES, 'UTF-8') . '"></head><body><p>Please wait, the payment is being processed...</p></body></html>';
 };
 
+// The gateway is asked at most once per window for the order (this page, the return page and its
+// refresh together): within it the page asks the browser to come back
+if (!$handler->claimWindow('o:' . (int) $orderId)) {
+    $waitPage();
+    exit;
+}
+
 try {
     $paymentStatus = $handler->getPaymentStatus($orderId, $attemptId);
 } catch (\Throwable $e) {
