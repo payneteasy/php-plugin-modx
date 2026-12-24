@@ -94,7 +94,7 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         // Card fields must not stay in the order storage of the session
         // (values stored before the card fields plugin was installed).
         // The plugin itself is created by the installer, not here.
-        foreach (['credit_card_number', 'card_printed_name', 'expire_month', 'expire_year', 'cvv2'] as $field) {
+        foreach (['credit_card_number', 'card_printed_name', 'expire_month', 'expire_year', 'cvv2', 'payneteasy_card_token'] as $field) {
             if (isset($_SESSION['minishop2']['order'][$field])) {
                 unset($_SESSION['minishop2']['order'][$field]);
             }
@@ -108,9 +108,19 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
      */
     private function getLockName(string $suffix): string
     {
+        return 'payneteasy_' . $this->shopHash() . '_' . $suffix;
+    }
+
+
+    /**
+     * Short hash of this shop (database and table prefix): names of locks and cache entries that
+     * may be shared by several sites.
+     */
+    private function shopHash(): string
+    {
         $shop = $this->modx->getOption('dbname') . '|' . $this->modx->getOption('table_prefix');
 
-        return 'payneteasy_' . substr(sha1($shop), 0, 16) . '_' . $suffix;
+        return substr(sha1($shop), 0, 16);
     }
 
 
@@ -740,6 +750,18 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
         // The card is taken only from a request over https: it is never sent on in clear text
         if ($this->config['payment_method'] == 'direct' && !$this->isHttpsRequest()) {
             throw new \Exception('The card form was sent without https; no sale is sent');
+        }
+
+        // The card is taken only from the order form of this session: the form carries the token the
+        // card fields plugin put into it (another site cannot send a card on behalf of the customer).
+        // A session without a token (the plugin did not run in it: files copied without the package
+        // installer, card fields not in the page output, a full-page cache) is taken as before.
+        if ($this->config['payment_method'] == 'direct') {
+            if ($this->getSessionCardToken() === null) {
+                $this->logger->debug(__FUNCTION__ . ' > the card fields plugin did not run in this session, the card form is taken without its token; Order id: ' . $this->order->get('id'));
+            } elseif (!$this->hasCardFormToken()) {
+                throw new \Exception('The card form was sent without the token of this session; no sale is sent');
+            }
         }
 
         $payneteasy_card_number       = $_POST['credit_card_number']??'';
@@ -2349,6 +2371,12 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
     private const STATUS_CHECK_SECONDS = 20;
 
     /**
+     * Window of the gateway status requests of the customer of an order, and of the repeats of one
+     * signed gateway request, seconds.
+     */
+    private const STATUS_WINDOW_SECONDS = 3;
+
+    /**
      * Lifetime of the 3-D Secure page link, seconds.
      */
     private const DIRECT_PAGE_TTL = 1800;
@@ -2439,6 +2467,102 @@ class PaynetEasy extends msPaymentHandler implements msPaymentInterface
     public function forgetDirectPage(int $orderId): void
     {
         unset($_SESSION['payneteasy_direct_page'][$orderId]);
+    }
+
+    /**
+     * The card form token of this session (null when the PaynetEasyCardFields plugin has not put
+     * one into a page of this session). The plugin puts it into the form, after the card number
+     * field, when the page is shown, and keeps it in the session.
+     */
+    private function getSessionCardToken(): ?string
+    {
+        $token = $_SESSION['payneteasy_card_token'] ?? null;
+
+        return is_string($token) && strlen($token) === 32 ? $token : null;
+    }
+
+    /**
+     * True when the order form was sent with the card form token of this session.
+     */
+    private function hasCardFormToken(): bool
+    {
+        $expected = $this->getSessionCardToken();
+        $given = $_POST['payneteasy_card_token'] ?? null;
+
+        return $expected !== null && is_string($given) && hash_equals($expected, $given);
+    }
+
+    /**
+     * True when the request carries a valid gateway signature that names a payment for this order
+     * (the payment is not checked against the attempts of the order here).
+     */
+    public function isGatewaySigned(int $orderId, array $params): bool
+    {
+        return $this->signedAttemptId($orderId, $params) !== '';
+    }
+
+    /**
+     * At most one request per STATUS_WINDOW_SECONDS for a key: 'o:<order id>' for the customer of
+     * an order (return page, its refresh, 3-D Secure page), 'n:' / 'r:' with the hash of the control
+     * code for one signed gateway notification / signed customer return. True: the request may go
+     * on, its window starts now. False: within the window, or another request holds the lock of the
+     * same key right now (the lock is busy). A database or lock error, or a window that cannot be
+     * read or stored, does not limit the request.
+     */
+    public function claimWindow(string $key): bool
+    {
+        $hash = sha1($key);
+        // The read and the write of the window are made under a lock of the key. GET_LOCK gives
+        // 1 (taken), 0 (busy: another request of the same key) or NULL (error).
+        $lockName = $this->getLockName('w' . substr($hash, 0, 24));
+        try {
+            $stmt = $this->modx->query('SELECT GET_LOCK(' . $this->modx->quote($lockName) . ', 2)');
+            $lock = $stmt ? $stmt->fetchColumn() : null;
+            if ($stmt) {
+                $stmt->closeCursor();
+            }
+        } catch (\Throwable $e) {
+            $lock = null;
+        }
+        if ($lock === null || $lock === false) {
+            $this->logger->error(__FUNCTION__ . ' > the lock of the window is not available, the request is not limited');
+
+            return true;
+        }
+        if ((string) $lock !== '1') {
+            return false;
+        }
+
+        try {
+            $cache = $this->modx->getCacheManager();
+            if (!$cache) {
+                return true;
+            }
+            // xPDO::OPT_CACHE_KEY: a cache partition of its own. The key names the shop too: the
+            // cache may be shared by several sites.
+            $options = ['cache_key' => 'payneteasy'];
+            $cacheKey = 'w_' . $this->shopHash() . '_' . $hash;
+            $now = microtime(true);
+            $last = $cache->get($cacheKey, $options);
+            if (is_numeric($last) && $now >= (float) $last && $now - (float) $last < self::STATUS_WINDOW_SECONDS) {
+                return false;
+            }
+            if (!$cache->set($cacheKey, $now, 60, $options)) {
+                $this->logger->error(__FUNCTION__ . ' > the window was not stored, the request is not limited');
+            }
+
+            return true;
+        } catch (\Throwable $e) {
+            $this->logger->error(__FUNCTION__ . ' > the window is not available, the request is not limited (' . get_class($e) . ')');
+
+            return true;
+        } finally {
+            try {
+                $this->releaseLock($lockName);
+            } catch (\Throwable $e) {
+                // The lock ends with the database connection
+            }
+        }
     }
 
     /**
